@@ -252,6 +252,13 @@ class SharePointDestination:
         names = [str(item["name"]) for item in items if "folder" in item and self._looks_like_date_folder(str(item["name"]))]
         return sorted(names, reverse=True)
 
+    def read_recording_sidecar(self, day: str, name: str, subfolder: str | None = None) -> dict:
+        path = f"{self.settings.output_parent_sp_path.rstrip('/')}/{day}"
+        if subfolder:
+            path += f"/{subfolder}"
+        item = self._item_by_path(f"{path}/{name}")
+        return self.client.json("GET", f"{GRAPH_BASE}/drives/{self.drive_id}/items/{item['id']}/content")
+
     def raw_items_in_date(self, calendar_date: str) -> list[dict[str, Any]]:
         return [
             item

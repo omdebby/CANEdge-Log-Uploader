@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from copy import deepcopy
 import os
+import math
 import re
 import tempfile
 from contextlib import nullcontext
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from . import rules
 from .config import Settings
-from .files import discover_dbcs, discover_canedge_logs, eastern_time, infer_device_id, mf4_inputs
+from .files import discover_dbcs, discover_canedge_logs, eastern_time, infer_device_id, mf4_inputs, sha256_file, CANEDGE_DEVICE_RE
 from .metadata import build_metadata, save_metadata, sidecar_path, new_session_id
 from .models import (
     ArtifactPlan,
@@ -28,6 +29,8 @@ from .models import (
     UploadPreviewItem,
 )
 from .naming import make_artifact_plans, make_raw_artifact_plan
+from .segmentation import RecordingInfo, Selection, file_signature
+from .recording_plan import PlannedProcessing, MANAGED_RAW_RE
 
 log = logging.getLogger(__name__)
 
@@ -62,7 +65,7 @@ def clean_can_source_names(mdf: Any) -> None:
             source.path = message_name
 
 
-class Processor:
+class Processor(PlannedProcessing):
     def __init__(
         self,
         settings: Settings,
@@ -71,6 +74,8 @@ class Processor:
         cancel: Event | None = None,
         metadata_values: dict[str, Any] | None = None,
         metadata_overwrite: bool = False,
+        recording_plan: dict[Path, list[Selection]] | None = None,
+        decoded_cache: dict | None = None,
     ):
         self.settings = settings
         self.destination = destination
@@ -81,6 +86,10 @@ class Processor:
         self._file_total = 0
         self.metadata_values = deepcopy(metadata_values) if metadata_values is not None else None
         self.metadata_overwrite = metadata_overwrite
+        self.recording_plan = None if recording_plan is None else {
+            path.resolve(): deepcopy(items) for path, items in recording_plan.items()
+        }
+        self.decoded_cache = decoded_cache if decoded_cache is not None else {}
         if self.metadata_values is not None:
             # Allocate once per batch, not once per sidecar.
             if not self.metadata_values.get("session_id"):
@@ -192,6 +201,7 @@ class Processor:
             raise RuntimeError("Upload requires a SharePoint destination")
         self.prepare_destination()
         summary.root_url = self.destination.root_url
+        self._validate_plan(files)
         with tempfile.TemporaryDirectory(prefix="canedge-uploader-") as directory:
             self._process_files(
                 files,
@@ -252,6 +262,7 @@ class Processor:
 
     def decode_local(self, inputs: list[Path], output_dir: Path) -> RunSummary:
         files = mf4_inputs(inputs)
+        self._validate_plan(files)
         output_dir = output_dir.expanduser().resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
         source_root = self._common_root(files)
@@ -311,6 +322,9 @@ class Processor:
                 self.destination.delete_decoded_files(day)
                 for file_index, local_raw in downloaded:
                     self._active_file_index = file_index
+                    if MANAGED_RAW_RE.search(local_raw.name):
+                        self._redecode_managed(local_raw, day, work_dir, dbcs, summary)
+                        continue
                     self._process_one(
                         local_raw,
                         work_dir,
@@ -358,18 +372,21 @@ class Processor:
                 self._check_cancel()
                 self._emit("file", f"Inspecting {source.name} ({index}/{len(files)})", index, len(files), source)
                 try:
-                    raw_filename = self._process_one(
-                        source,
-                        source_root,
-                        dbcs,
-                        work_dir,
-                        summary,
-                        upload_decoded=upload_decoded,
-                        upload_raw=upload_raw,
-                        skip_existing_decoded=skip_existing_decoded,
-                        overwrite_decoded=overwrite_decoded,
-                        overwrite_raw=overwrite_raw,
-                    )
+                    if self.recording_plan is not None:
+                        raw_filename = self._process_planned(source, source_root, dbcs, work_dir, summary, upload_raw)
+                    else:
+                        raw_filename = self._process_one(
+                            source,
+                            source_root,
+                            dbcs,
+                            work_dir,
+                            summary,
+                            upload_decoded=upload_decoded,
+                            upload_raw=upload_raw,
+                            skip_existing_decoded=skip_existing_decoded,
+                            overwrite_decoded=overwrite_decoded,
+                            overwrite_raw=overwrite_raw,
+                        )
                 except CancelledError:
                     raise
                 except Exception as exc:
@@ -384,6 +401,38 @@ class Processor:
                 finally:
                     if not self.cancel.is_set():
                         self._emit("file_complete", f"Finished file {index} of {len(files)}", index, len(files), source)
+
+    def inspect_recordings(self, files: list[Path], root: Path) -> dict[Path, RecordingInfo]:
+        from asammdf import MDF
+
+        details = {}
+        for index, source in enumerate(files, 1):
+            self._check_cancel()
+            self._emit("inspect", f"Reading timing for {source}", index, len(files), source)
+            device = self._device_id(source, root)
+            try:
+                signature = file_signature(source)
+                with MDF(str(source)) as raw:
+                    context = self._context_from_mdf(raw, source, root)
+                details[source] = RecordingInfo(context.start_time, context.duration_seconds, device, signature)
+            except (CancelledError, MemoryError):
+                raise
+            except Exception as exc:
+                log.warning("Could not inspect %s", source, exc_info=True)
+                details[source] = RecordingInfo(device=device, error=str(exc))
+        return details
+
+    def _decode(self, raw, source: Path, dbcs: list[Path]):
+        self._check_cancel()
+        return raw.extract_bus_logging(
+            database_files={"CAN": [(str(path), self.settings.decode_can_bus) for path in dbcs]},
+            version="4.10", progress=self._decode_progress(source),
+        )
+
+    @staticmethod
+    def _device_id(source: Path, source_root: Path) -> str:
+        device = source.parent.parent.name
+        return device.upper() if CANEDGE_DEVICE_RE.fullmatch(device) else infer_device_id(source, source_root)
 
     def _process_one(
         self,
@@ -423,11 +472,7 @@ class Processor:
                     return raw_plan.filename
 
             self._emit("decode", f"Decoding {source.name}", file=source)
-            decoded = raw.extract_bus_logging(
-                database_files={"CAN": [(str(path), self.settings.decode_can_bus) for path in dbcs]},
-                version="4.10",
-                progress=self._decode_progress(source),
-            )
+            decoded = self._decode(raw, source, dbcs)
             clean_can_source_names(decoded)
             decoded.header.start_time = context.start_time
             summary.decoded += 1
@@ -513,7 +558,7 @@ class Processor:
             source_digest="",
             dbc_digest="",
             start_time=local_start,
-            device_id=infer_device_id(source, source_root),
+            device_id=self._device_id(source, source_root),
             duration_seconds=self._recording_duration(raw),
         )
 
@@ -650,6 +695,7 @@ class Processor:
                 str(item.get("name", ""))
                 for item in self.destination.raw_items_in_date(day)
                 if RAW_UPLOAD_FILENAME_RE.match(str(item.get("name", "")))
+                and not MANAGED_RAW_RE.search(str(item.get("name", "")))
             ]
             if names:
                 return day, max(names)
@@ -672,7 +718,9 @@ class Processor:
         last_timestamp = getattr(mdf, "last_timestamp", None)
         if last_timestamp is not None:
             try:
-                return max(0.0, float(last_timestamp))
+                value = float(last_timestamp)
+                if math.isfinite(value):
+                    return max(0.0, value)
             except (TypeError, ValueError):
                 pass
 
@@ -684,7 +732,9 @@ class Processor:
                 log.debug("Unable to read master timestamps for MDF group %s", group_index, exc_info=True)
                 continue
             if len(master):
-                duration = max(duration, float(master[-1]))
+                value = float(master[-1])
+                if math.isfinite(value):
+                    duration = max(duration, value)
         return duration
 
     def _common_root(self, files: list[Path]) -> Path:
