@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import json
+from datetime import date
 import queue
 import re
 import threading
@@ -13,6 +15,7 @@ import tkinter as tk
 from .config import load_settings
 from .files import detect_removable_source
 from .logging_setup import configure_logging
+from .metadata import build_metadata, new_session_id
 from .models import CloudDay, ProgressEvent, RunSummary, UploadPreview
 from .pipeline import Processor
 from .sharepoint import GraphClient, SharePointDestination
@@ -33,15 +36,12 @@ def _overall_percent(event: ProgressEvent) -> float:
     stage_fraction = {
         "file": 0.02,
         "cleanup": 0.02,
-        "preview": 0.2,
-        "check": 0.7,
         "download": 0.18,
         "skip": 1.0,
         "error": 1.0,
         "save": 0.78,
         "saved": 0.82,
         "upload": 0.82,
-        "state": 1.0,
         "file_complete": 1.0,
     }.get(event.stage, 0.0)
     if event.stage == "decode":
@@ -61,8 +61,8 @@ class UploaderWindow:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("CANedge Log Uploader")
-        self.root.geometry("860x720")
-        self.root.minsize(760, 620)
+        self.root.geometry("940x860")
+        self.root.minsize(820, 800)
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.cancel_event = threading.Event()
         self.worker: threading.Thread | None = None
@@ -80,6 +80,21 @@ class UploaderWindow:
         self.day_vars: list[tuple[CloudDay, tk.BooleanVar]] = []
         self.upload_preview: UploadPreview | None = None
         self.preview_source = ""
+        self.metadata_enabled = tk.BooleanVar(value=True)
+        self.metadata_overwrite = tk.BooleanVar(value=False)
+        self.metadata_vars = {
+            name: tk.StringVar() for name in (
+                "driver", "track", "purpose", "rear_wing", "front_wing",
+                "tire_pressure_psi", "weather", "session_id", "session_date", "aero_package",
+                "temperature_f", "track_condition", "front_spring_rate", "rear_spring_rate",
+                "spring_rate_unit", "time_reference",
+            )
+        }
+        self.metadata_vars["session_id"].set(new_session_id())
+        self.metadata_vars["session_date"].set(date.today().isoformat())
+        self.metadata_vars["spring_rate_unit"].set("N/mm")
+        self.metadata_vars["time_reference"].set("UTC")
+        self._worker_sharepoint_path = self.sharepoint_path.get().strip()
         self.status = tk.StringVar(value=self._initial_status(detected))
         self.file_count = tk.StringVar(value="0 / 0 files")
         self.progress_value = tk.DoubleVar(value=0)
@@ -159,8 +174,13 @@ class UploaderWindow:
         ttk.Entry(output_row, textvariable=self.local_output).pack(side="left", fill="x", expand=True)
         ttk.Button(output_row, text="Choose Output…", command=self._browse_local_output).pack(side="left", padx=(8, 0))
 
-        self.preview_frame = ttk.LabelFrame(outer, text="Preview", padding=8)
-        self.preview_frame.pack(fill="both", expand=True, pady=(14, 0))
+        self.details = ttk.Notebook(outer)
+        self.details.pack(fill="both", expand=True, pady=(14, 0))
+        metadata_frame = ttk.Frame(self.details, padding=10)
+        self.details.add(metadata_frame, text="Test Run Metadata")
+        self._build_metadata_form(metadata_frame)
+        self.preview_frame = ttk.Frame(self.details, padding=8)
+        self.details.add(self.preview_frame, text="Upload Preview")
         self.preview_text = tk.Text(self.preview_frame, height=8, state="disabled", wrap="word", font=("Consolas", 9))
         self.preview_text.pack(fill="both", expand=True)
 
@@ -182,7 +202,7 @@ class UploaderWindow:
 
         log_frame = ttk.LabelFrame(outer, text="Activity", padding=8)
         log_frame.pack(fill="both", expand=True)
-        self.activity = tk.Text(log_frame, height=8, state="disabled", wrap="word", font=("Consolas", 9))
+        self.activity = tk.Text(log_frame, height=4, state="disabled", wrap="word", font=("Consolas", 9))
         activity_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.activity.yview)
         self.activity.configure(yscrollcommand=activity_scroll.set)
         self.activity.pack(side="left", fill="both", expand=True)
@@ -193,17 +213,107 @@ class UploaderWindow:
         self.upload_frame.pack_forget()
         self.redecode_frame.pack_forget()
         self.local_frame.pack_forget()
-        self.preview_frame.pack_forget()
         if self.mode.get() == "upload":
-            self.upload_frame.pack(fill="x", pady=(14, 0), before=self.progress_header)
-            self.preview_frame.pack(fill="both", expand=True, pady=(14, 0), before=self.progress_header)
+            self.upload_frame.pack(fill="x", pady=(14, 0), before=self.details)
+            self.details.tab(self.preview_frame, state="normal")
             self.start_button.configure(text="Upload", state="normal" if self.upload_preview else "disabled")
         elif self.mode.get() == "redecode":
-            self.redecode_frame.pack(fill="both", expand=True, pady=(14, 0), before=self.progress_header)
+            self.redecode_frame.pack(fill="both", expand=True, pady=(14, 0), before=self.details)
+            self.details.select(0)
+            self.details.tab(self.preview_frame, state="disabled")
             self.start_button.configure(text="Re-decode", state="normal")
         else:
-            self.local_frame.pack(fill="x", pady=(14, 0), before=self.progress_header)
+            self.local_frame.pack(fill="x", pady=(14, 0), before=self.details)
+            self.details.select(0)
+            self.details.tab(self.preview_frame, state="disabled")
             self.start_button.configure(text="Decode Locally", state="normal")
+
+    def _build_metadata_form(self, parent):
+        ttk.Checkbutton(parent, text="Create JSON metadata for this session",
+                        variable=self.metadata_enabled, command=self._sync_metadata_form).pack(anchor="w")
+        ttk.Label(parent, text="All selected recordings share this session. Start a new session for a different test.",
+                  wraplength=720, foreground="#555").pack(anchor="w", pady=(2, 6))
+        tabs = ttk.Notebook(parent)
+        tabs.pack(fill="both", expand=True)
+        self.metadata_entries = []
+        groups = (
+            ("Session", (("Session ID *", "session_id"), ("Date (YYYY-MM-DD) *", "session_date"),
+                         ("Driver *", "driver"), ("Location *", "track"),
+                         ("Test type *", "purpose"), ("Time reference *", "time_reference"))),
+            ("Vehicle", (("Aero package", "aero_package"), ("Tire pressure (psi)", "tire_pressure_psi"),
+                         ("Front wing", "front_wing"), ("Rear wing", "rear_wing"),
+                         ("Front spring rate", "front_spring_rate"), ("Rear spring rate", "rear_spring_rate"),
+                         ("Spring units (N/mm or lb/in)", "spring_rate_unit"))),
+            ("Environment", (("Temperature (°F)", "temperature_f"), ("Track condition", "track_condition"),
+                             ("Weather", "weather"))),
+        )
+        for title, fields in groups:
+            frame = ttk.Frame(tabs, padding=8)
+            tabs.add(frame, text=title)
+            for index, (label, name) in enumerate(fields):
+                row, col = index // 2, (index % 2) * 2
+                ttk.Label(frame, text=label).grid(row=row, column=col, sticky="w", padx=(0, 6), pady=4)
+                entry = ttk.Entry(frame, textvariable=self.metadata_vars[name], width=22)
+                entry.grid(row=row, column=col + 1, sticky="ew", padx=(0, 12), pady=4)
+                self.metadata_entries.append(entry)
+            frame.columnconfigure(1, weight=1)
+            frame.columnconfigure(3, weight=1)
+            if title == "Session":
+                button = ttk.Button(frame, text="New session ID", command=self._new_session)
+                button.grid(row=3, column=0, sticky="w", pady=4)
+                self.metadata_entries.append(button)
+                ttk.Label(frame, text="Notes").grid(row=4, column=0, sticky="nw")
+                self.metadata_notes = tk.Text(frame, height=2, wrap="word", font=("Segoe UI", 9))
+                self.metadata_notes.grid(row=4, column=1, columnspan=3, sticky="ew")
+        advanced = ttk.Frame(tabs, padding=8)
+        tabs.add(advanced, text="Extensions")
+        ttk.Label(advanced, text='Extra fields (JSON object), e.g. {"vehicle": {"damper_clicks": 4}}',
+                  wraplength=720).pack(anchor="w")
+        self.metadata_extensions = tk.Text(advanced, height=3, wrap="word")
+        self.metadata_extensions.insert("1.0", "{}")
+        self.metadata_extensions.pack(fill="both", expand=True)
+        ttk.Label(advanced, text='Linked sources (JSON array): recording_id, type, format, file; optional start_time with timezone. '
+                  'These are references only; GPS/video files are not uploaded or decoded.', wraplength=720).pack(anchor="w")
+        self.metadata_sources = tk.Text(advanced, height=3, wrap="word")
+        self.metadata_sources.insert("1.0", "[]")
+        self.metadata_sources.pack(fill="both", expand=True)
+        self.metadata_replace_check = ttk.Checkbutton(
+            parent, text="Replace existing JSON metadata (otherwise keep it)", variable=self.metadata_overwrite)
+        self.metadata_replace_check.pack(anchor="w", pady=(4, 0))
+        self._sync_metadata_form()
+
+    def _new_session(self):
+        self.metadata_vars["session_id"].set(new_session_id())
+        self.metadata_vars["session_date"].set(date.today().isoformat())
+
+    def _sync_metadata_form(self):
+        state = "normal" if self.metadata_enabled.get() else "disabled"
+        for entry in self.metadata_entries:
+            entry.configure(state=state)
+        for widget in (self.metadata_notes, self.metadata_extensions, self.metadata_sources,
+                       self.metadata_replace_check):
+            widget.configure(state=state)
+
+    def _metadata_values(self):
+        if not self.metadata_enabled.get():
+            return None
+        values = {name: variable.get().strip() for name, variable in self.metadata_vars.items()}
+        for field in ("tire_pressure_psi", "temperature_f", "front_spring_rate", "rear_spring_rate"):
+            try:
+                values[field] = float(values[field]) if values[field] else None
+            except ValueError as exc:
+                raise ValueError(f"{field.replace('_', ' ')} must be a number, or blank if unknown.") from exc
+        if not values["session_id"] or not values["session_date"]:
+            raise ValueError("Session ID and date are required. Use New session ID to generate them.")
+        values["notes"] = self.metadata_notes.get("1.0", "end-1c").strip()
+        for key, widget, default in (("extensions", self.metadata_extensions, "{}"),
+                                     ("data_sources", self.metadata_sources, "[]")):
+            try:
+                values[key] = json.loads(widget.get("1.0", "end-1c").strip() or default)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {key} JSON: {exc}") from exc
+        build_metadata("validation.mf4", **values)
+        return values
 
     def _sync_days_scrollregion(self, _event=None):
         self.days_canvas.configure(scrollregion=self.days_canvas.bbox("all"))
@@ -248,19 +358,28 @@ class UploaderWindow:
         self._start_worker("load_days", self._run_load_cloud_days)
 
     def _start(self):
+        if self.worker and self.worker.is_alive():
+            return
+        try:
+            metadata_values = self._metadata_values()
+        except ValueError as exc:
+            self.details.select(0)
+            messagebox.showerror("Check metadata for errors", str(exc))
+            return
+        metadata_overwrite = self.metadata_overwrite.get()
         mode = self.mode.get()
         if mode == "upload":
             source = Path(self.sd_source.get()).expanduser()
             if not self.upload_preview or self.preview_source != str(source.resolve()):
                 messagebox.showerror("Preview required", "Preview the SD card before uploading.")
                 return
-            self._start_worker("upload", self._run_upload, source, self.upload_preview)
+            self._start_worker("upload", self._run_upload, source, self.upload_preview, metadata_values, metadata_overwrite)
         elif mode == "redecode":
             selected = [day.name for day, selected_var in self.day_vars if selected_var.get()]
             if not selected:
                 messagebox.showerror("Days required", "Load and check one or more days.")
                 return
-            self._start_worker("redecode", self._run_redecode, selected)
+            self._start_worker("redecode", self._run_redecode, selected, metadata_values, metadata_overwrite)
         else:
             if not self.local_inputs:
                 messagebox.showerror("MF4 input required", "Choose one or more MF4 files, or a folder containing MF4 files.")
@@ -268,12 +387,24 @@ class UploaderWindow:
             if not self.local_output.get().strip():
                 messagebox.showerror("Output required", "Choose a local output folder.")
                 return
-            self._start_worker("local", self._run_local_decode, list(self.local_inputs), Path(self.local_output.get()))
+            self._start_worker("local", self._run_local_decode, list(self.local_inputs), Path(self.local_output.get()), metadata_values, metadata_overwrite)
 
     def _start_worker(self, label: str, target, *args):
         if self.worker and self.worker.is_alive():
             return
         self.cancel_event.clear()
+        self._worker_sharepoint_path = self.sharepoint_path.get().strip()
+        # Freeze all form and mode controls while the worker uses their snapshot.
+        self._disabled_controls = []
+        def freeze(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, (ttk.Entry, ttk.Button, ttk.Checkbutton, ttk.Radiobutton)):
+                    self._disabled_controls.append((child, child.instate(["disabled"])))
+                    child.state(["disabled"])
+                freeze(child)
+        freeze(self.root)
+        for widget in (self.metadata_notes, self.metadata_extensions, self.metadata_sources):
+            widget.configure(state="disabled")
         self.start_button.configure(state="disabled")
         self.preview_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
@@ -295,17 +426,18 @@ class UploaderWindow:
 
     def _run_preview_upload(self, source: Path):
         try:
-            settings = replace(load_settings(), output_parent_sp_path=self.sharepoint_path.get().strip())
+            settings = replace(load_settings(), output_parent_sp_path=self._worker_sharepoint_path)
             processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event)
             preview = processor.preview_upload_from_sd(source)
             self.events.put(("preview", preview))
         except Exception as exc:
             self.events.put(("error", exc))
 
-    def _run_upload(self, source: Path, preview: UploadPreview):
+    def _run_upload(self, source: Path, preview: UploadPreview, metadata_values=None, metadata_overwrite=False):
         try:
-            settings = replace(load_settings(), output_parent_sp_path=self.sharepoint_path.get().strip())
-            processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event)
+            settings = replace(load_settings(), output_parent_sp_path=self._worker_sharepoint_path)
+            processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event,
+                                  metadata_values=metadata_values, metadata_overwrite=metadata_overwrite)
             summary = processor.upload_from_sd(source, preview)
             self.events.put(("done", summary))
         except Exception as exc:
@@ -313,25 +445,27 @@ class UploaderWindow:
 
     def _run_load_cloud_days(self):
         try:
-            settings = replace(load_settings(), output_parent_sp_path=self.sharepoint_path.get().strip())
+            settings = replace(load_settings(), output_parent_sp_path=self._worker_sharepoint_path)
             processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event)
             self.events.put(("cloud_days", processor.list_cloud_days()))
         except Exception as exc:
             self.events.put(("error", exc))
 
-    def _run_redecode(self, days: list[str]):
+    def _run_redecode(self, days: list[str], metadata_values=None, metadata_overwrite=False):
         try:
-            settings = replace(load_settings(), output_parent_sp_path=self.sharepoint_path.get().strip())
-            processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event)
+            settings = replace(load_settings(), output_parent_sp_path=self._worker_sharepoint_path)
+            processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event,
+                                  metadata_values=metadata_values, metadata_overwrite=metadata_overwrite)
             summary = processor.redecode_cloud_days(days)
             self.events.put(("done", summary))
         except Exception as exc:
             self.events.put(("error", exc))
 
-    def _run_local_decode(self, inputs: list[Path], output_dir: Path):
+    def _run_local_decode(self, inputs: list[Path], output_dir: Path, metadata_values=None, metadata_overwrite=False):
         try:
             settings = load_settings()
-            processor = Processor(settings, progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event)
+            processor = Processor(settings, progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event,
+                                  metadata_values=metadata_values, metadata_overwrite=metadata_overwrite)
             summary = processor.decode_local(inputs, output_dir)
             self.events.put(("local_output", str(output_dir.expanduser().resolve())))
             self.events.put(("done", summary))
@@ -387,20 +521,19 @@ class UploaderWindow:
     def _handle_preview(self, preview: UploadPreview):
         self.upload_preview = preview
         self.preview_source = str(preview.source_root.resolve())
-        upload_items = preview.upload_items
         lines = [
-            f"{len(preview.items)} CANedge logs found on {preview.source_root}; {preview.upload_count} will upload.",
-            *preview.notes,
-        ]
-        lines += [
+            f"{len(preview.items)} MF4 files found on {preview.source_root}",
+            f"{preview.upload_count} raw files will be uploaded; {len(preview.items) - preview.upload_count} raw files are already in SharePoint.",
             "Decoded outputs will be generated during upload from the same raw logs.",
             "",
         ]
-        for item in upload_items[:200]:
-            lines.append(item.label)
-        if len(upload_items) > 200:
-            lines.append(f"... plus {len(upload_items) - 200} more")
+        for item in preview.items[:200]:
+            status = "raw already uploaded" if item.raw_exists else "raw will upload"
+            lines.append(f"{item.calendar_date}  {item.raw_filename}  [{status}]")
+        if len(preview.items) > 200:
+            lines.append(f"... plus {len(preview.items) - 200} more")
         self._set_preview("\n".join(lines))
+        self.details.select(self.preview_frame)
         self.status.set("Preview ready. Review the list, then click Upload.")
         self._set_idle()
 
@@ -444,6 +577,10 @@ class UploaderWindow:
             messagebox.showwarning("Completed with errors", f"Some files failed. See the activity panel and debug log:\n{self.log_file}")
 
     def _set_idle(self):
+        for control, was_disabled in getattr(self, "_disabled_controls", []):
+            control.state(["disabled"] if was_disabled else ["!disabled"])
+        self._disabled_controls = []
+        self._sync_metadata_form()
         self.preview_button.configure(state="normal")
         self.cancel_button.configure(state="disabled")
         self._sync_mode()
