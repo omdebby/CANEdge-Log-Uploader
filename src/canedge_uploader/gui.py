@@ -6,6 +6,7 @@ from datetime import date
 import queue
 import re
 import threading
+from tempfile import TemporaryDirectory
 import webbrowser
 from dataclasses import replace
 from pathlib import Path
@@ -13,11 +14,12 @@ from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
 from .config import load_settings
-from .files import detect_removable_source
+from .files import detect_removable_source, mf4_inputs
 from .logging_setup import configure_logging
 from .metadata import build_metadata, new_session_id
 from .models import CloudDay, ProgressEvent, RunSummary, UploadPreview
-from .pipeline import Processor
+from .pipeline import CancelledError, Processor
+from .recording_review import RecordingReview
 from .sharepoint import GraphClient, SharePointDestination
 
 log = logging.getLogger(__name__)
@@ -57,7 +59,7 @@ def _overall_percent(event: ProgressEvent) -> float:
     return min(100.0, (completed_before + stage_fraction) / event.file_total * 100.0)
 
 
-class UploaderWindow:
+class UploaderWindow(RecordingReview):
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("CANedge Log Uploader")
@@ -80,7 +82,10 @@ class UploaderWindow:
         self.day_vars: list[tuple[CloudDay, tk.BooleanVar]] = []
         self.upload_preview: UploadPreview | None = None
         self.preview_source = ""
+        self.decoded_cache = {}
+        self.preview_cache_dir = TemporaryDirectory(prefix='canedge-preview-')
         self.metadata_enabled = tk.BooleanVar(value=True)
+        self.legacy_metadata_enabled = True
         self.metadata_overwrite = tk.BooleanVar(value=False)
         self.metadata_vars = {
             name: tk.StringVar() for name in (
@@ -101,6 +106,7 @@ class UploaderWindow:
         self._build()
         self._sync_mode()
         self.root.after(100, self._drain_events)
+        self.root.protocol('WM_DELETE_WINDOW', self._close)
 
     def _initial_status(self, detected: Path | None) -> str:
         if detected:
@@ -176,9 +182,12 @@ class UploaderWindow:
 
         self.details = ttk.Notebook(outer)
         self.details.pack(fill="both", expand=True, pady=(14, 0))
-        metadata_frame = ttk.Frame(self.details, padding=10)
-        self.details.add(metadata_frame, text="Test Run Metadata")
-        self._build_metadata_form(metadata_frame)
+        self.recording_frame = ttk.Frame(self.details, padding=8)
+        self.details.add(self.recording_frame, text="Recordings")
+        self._build_review(self.recording_frame)
+        self.metadata_frame = ttk.Frame(self.details, padding=10)
+        self.details.add(self.metadata_frame, text="Test Run Metadata")
+        self._build_metadata_form(self.metadata_frame)
         self.preview_frame = ttk.Frame(self.details, padding=8)
         self.details.add(self.preview_frame, text="Upload Preview")
         self.preview_text = tk.Text(self.preview_frame, height=8, state="disabled", wrap="word", font=("Consolas", 9))
@@ -210,29 +219,48 @@ class UploaderWindow:
         ttk.Label(outer, text=f"Debug log: {self.log_file}", foreground="#666").pack(anchor="w", pady=(8, 0))
 
     def _sync_mode(self):
+        redecode = self.mode.get() == "redecode"
+        if redecode and self.metadata_targets:
+            self.metadata_targets = []
+            self.metadata_apply_button.state(["disabled"])
+        self.details.tab(self.recording_frame, state="disabled" if redecode else "normal")
+        if redecode:
+            self.details.select(self.metadata_frame)
+            self.metadata_enabled.set(self.legacy_metadata_enabled)
+            self.metadata_enabled_check.pack(anchor="w", before=self.metadata_target_heading)
+            self.metadata_apply_button.pack_forget()
+            self.metadata_target_label.set("Re-decode metadata applies to legacy recordings.")
+        else:
+            self.metadata_enabled.set(True)
+            self.metadata_enabled_check.pack_forget()
+            self.metadata_apply_button.pack(anchor="w", pady=3)
+            self.metadata_target_label.set("Choose recordings to edit their metadata.")
+        self._sync_metadata_form()
         self.upload_frame.pack_forget()
         self.redecode_frame.pack_forget()
         self.local_frame.pack_forget()
         if self.mode.get() == "upload":
             self.upload_frame.pack(fill="x", pady=(14, 0), before=self.details)
             self.details.tab(self.preview_frame, state="normal")
-            self.start_button.configure(text="Upload", state="normal" if self.upload_preview else "disabled")
+            self.start_button.configure(text="Upload", state="normal" if self.upload_preview and self.review_mode == "upload" else "disabled")
         elif self.mode.get() == "redecode":
             self.redecode_frame.pack(fill="both", expand=True, pady=(14, 0), before=self.details)
-            self.details.select(0)
             self.details.tab(self.preview_frame, state="disabled")
             self.start_button.configure(text="Re-decode", state="normal")
         else:
             self.local_frame.pack(fill="x", pady=(14, 0), before=self.details)
-            self.details.select(0)
             self.details.tab(self.preview_frame, state="disabled")
-            self.start_button.configure(text="Decode Locally", state="normal")
+            self.start_button.configure(text="Decode Locally", state="normal" if self.review_mode == "local" else "disabled")
 
     def _build_metadata_form(self, parent):
-        ttk.Checkbutton(parent, text="Create JSON metadata for this session",
-                        variable=self.metadata_enabled, command=self._sync_metadata_form).pack(anchor="w")
-        ttk.Label(parent, text="All selected recordings share this session. Start a new session for a different test.",
-                  wraplength=720, foreground="#555").pack(anchor="w", pady=(2, 6))
+        self.metadata_enabled_check = ttk.Checkbutton(parent, text="Create JSON metadata for this session",
+                        variable=self.metadata_enabled, command=self._toggle_legacy_metadata)
+        self.metadata_target_label = tk.StringVar(value="Choose recordings to edit their metadata.")
+        self.metadata_target_heading = ttk.Label(parent, textvariable=self.metadata_target_label, wraplength=720)
+        self.metadata_target_heading.pack(anchor="w", pady=(2, 6))
+        self.metadata_apply_button = ttk.Button(parent, text="Save Recording Metadata",
+                                                command=self._save_review_metadata, state="disabled")
+        self.metadata_apply_button.pack(anchor="w", pady=3)
         tabs = ttk.Notebook(parent)
         tabs.pack(fill="both", expand=True)
         self.metadata_entries = []
@@ -282,6 +310,30 @@ class UploaderWindow:
         self.metadata_replace_check.pack(anchor="w", pady=(4, 0))
         self._sync_metadata_form()
 
+    def _toggle_legacy_metadata(self):
+        self.legacy_metadata_enabled = self.metadata_enabled.get()
+        self._sync_metadata_form()
+
+    def _load_metadata_form(self, values):
+        for name, variable in self.metadata_vars.items():
+            value = values.get(name)
+            variable.set("" if value is None else str(value))
+        for widget, value in (
+            (self.metadata_notes, values.get("notes", "")),
+            (self.metadata_extensions, json.dumps(values.get("extensions", {}), indent=2)),
+            (self.metadata_sources, json.dumps(values.get("data_sources", []), indent=2)),
+        ):
+            widget.delete("1.0", "end")
+            widget.insert("1.0", value)
+
+    def _close(self):
+        if self.worker and self.worker.is_alive():
+            self.cancel_event.set()
+            self.root.after(100, self._close)
+            return
+        self.preview_cache_dir.cleanup()
+        self.root.destroy()
+
     def _new_session(self):
         self.metadata_vars["session_id"].set(new_session_id())
         self.metadata_vars["session_date"].set(date.today().isoformat())
@@ -327,8 +379,7 @@ class UploaderWindow:
             self.sd_source.set(selected)
             self.upload_preview = None
             self.preview_source = ""
-            self._set_preview("Preview required. Select the SD card root, then click Preview Upload.")
-            self._sync_mode()
+            self._preview_upload()
 
     def _browse_local_output(self):
         selected = filedialog.askdirectory(title="Select local output folder")
@@ -340,12 +391,14 @@ class UploaderWindow:
         if selected:
             self.local_inputs = [Path(path) for path in selected]
             self.local_input_label.configure(text=f"{len(self.local_inputs)} files selected")
+            self._start_worker("local discovery", self._run_local_review, self.local_inputs)
 
     def _choose_local_folder(self):
         selected = filedialog.askdirectory(title="Select folder containing MF4 files")
         if selected:
             self.local_inputs = [Path(selected)]
             self.local_input_label.configure(text=f"Folder: {selected}")
+            self._start_worker("local discovery", self._run_local_review, self.local_inputs)
 
     def _preview_upload(self):
         source = Path(self.sd_source.get()).expanduser()
@@ -360,34 +413,34 @@ class UploaderWindow:
     def _start(self):
         if self.worker and self.worker.is_alive():
             return
-        try:
-            metadata_values = self._metadata_values()
-        except ValueError as exc:
-            self.details.select(0)
-            messagebox.showerror("Check metadata for errors", str(exc))
-            return
-        metadata_overwrite = self.metadata_overwrite.get()
         mode = self.mode.get()
-        if mode == "upload":
-            source = Path(self.sd_source.get()).expanduser()
-            if not self.upload_preview or self.preview_source != str(source.resolve()):
-                messagebox.showerror("Preview required", "Preview the SD card before uploading.")
+        metadata_overwrite = self.metadata_overwrite.get()
+        try:
+            if mode == "redecode":
+                selected = [day.name for day, selected_var in self.day_vars if selected_var.get()]
+                if not selected:
+                    raise ValueError("Load and check one or more days.")
+                self._start_worker("redecode", self._run_redecode, selected, self._metadata_values(), metadata_overwrite)
                 return
-            self._start_worker("upload", self._run_upload, source, self.upload_preview, metadata_values, metadata_overwrite)
-        elif mode == "redecode":
-            selected = [day.name for day, selected_var in self.day_vars if selected_var.get()]
-            if not selected:
-                messagebox.showerror("Days required", "Load and check one or more days.")
-                return
-            self._start_worker("redecode", self._run_redecode, selected, metadata_values, metadata_overwrite)
-        else:
-            if not self.local_inputs:
-                messagebox.showerror("MF4 input required", "Choose one or more MF4 files, or a folder containing MF4 files.")
-                return
-            if not self.local_output.get().strip():
-                messagebox.showerror("Output required", "Choose a local output folder.")
-                return
-            self._start_worker("local", self._run_local_decode, list(self.local_inputs), Path(self.local_output.get()), metadata_values, metadata_overwrite)
+            if mode != self.review_mode:
+                raise ValueError("Choose or preview a source before starting.")
+            if mode == "upload":
+                source = Path(self.sd_source.get()).expanduser()
+                if not self.upload_preview or self.preview_source != str(source.resolve()):
+                    raise ValueError("Preview the current SD card before uploading.")
+                plan = self._review_plan()
+                if not plan:
+                    raise ValueError("There are no new recordings to upload.")
+                self._start_worker("upload", self._run_upload, source, self.upload_preview, plan, metadata_overwrite)
+            else:
+                if not self.local_output.get().strip():
+                    raise ValueError("Choose a local output folder.")
+                plan = self._review_plan()
+                if not plan:
+                    raise ValueError("There are no recordings to decode.")
+                self._start_worker("local decode", self._run_local_decode, list(plan), Path(self.local_output.get()), plan, metadata_overwrite)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("Review required", str(exc))
 
     def _start_worker(self, label: str, target, *args):
         if self.worker and self.worker.is_alive():
@@ -430,14 +483,37 @@ class UploaderWindow:
             processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event)
             preview = processor.preview_upload_from_sd(source)
             self.events.put(("preview", preview))
+            self.events.put(("recording_info", processor.inspect_recordings([item.source_path for item in preview.items], source.resolve())))
         except Exception as exc:
             self.events.put(("error", exc))
 
-    def _run_upload(self, source: Path, preview: UploadPreview, metadata_values=None, metadata_overwrite=False):
+    def _run_local_review(self, inputs: list[Path]):
+        try:
+            processor = Processor(load_settings(), progress=lambda event: self.events.put(("progress", event)),
+                                  cancel=self.cancel_event)
+            files = mf4_inputs(inputs)
+            self.events.put(("local_review", files))
+            self.events.put(("recording_info", processor.inspect_recordings(files, processor._common_root(files))))
+        except Exception as exc:
+            self.events.put(("error", exc))
+
+    def _run_speed_suggestions(self, path, duration, settings):
+        try:
+            processor = Processor(load_settings(), progress=lambda event: self.events.put(("progress", event)),
+                                  cancel=self.cancel_event, decoded_cache=self.decoded_cache)
+            ranges = processor.suggest_segments(path, duration, settings, Path(self.preview_cache_dir.name))
+            self.events.put(("suggestions", (path, ranges)))
+        except ValueError as exc:
+            self.events.put(("suggestions_unavailable", str(exc)))
+        except Exception as exc:
+            self.events.put(("error", exc))
+
+    def _run_upload(self, source: Path, preview: UploadPreview, plan, metadata_overwrite=False):
         try:
             settings = replace(load_settings(), output_parent_sp_path=self._worker_sharepoint_path)
             processor = Processor(settings, destination=self._destination(settings), progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event,
-                                  metadata_values=metadata_values, metadata_overwrite=metadata_overwrite)
+                                  recording_plan=plan, metadata_overwrite=metadata_overwrite,
+                                  decoded_cache=self.decoded_cache)
             summary = processor.upload_from_sd(source, preview)
             self.events.put(("done", summary))
         except Exception as exc:
@@ -461,11 +537,12 @@ class UploaderWindow:
         except Exception as exc:
             self.events.put(("error", exc))
 
-    def _run_local_decode(self, inputs: list[Path], output_dir: Path, metadata_values=None, metadata_overwrite=False):
+    def _run_local_decode(self, inputs: list[Path], output_dir: Path, plan, metadata_overwrite=False):
         try:
             settings = load_settings()
             processor = Processor(settings, progress=lambda event: self.events.put(("progress", event)), cancel=self.cancel_event,
-                                  metadata_values=metadata_values, metadata_overwrite=metadata_overwrite)
+                                  recording_plan=plan, metadata_overwrite=metadata_overwrite,
+                                  decoded_cache=self.decoded_cache)
             summary = processor.decode_local(inputs, output_dir)
             self.events.put(("local_output", str(output_dir.expanduser().resolve())))
             self.events.put(("done", summary))
@@ -480,6 +557,22 @@ class UploaderWindow:
                     self._handle_progress(payload)  # type: ignore[arg-type]
                 elif kind == "preview":
                     self._handle_preview(payload)  # type: ignore[arg-type]
+                elif kind == "local_review":
+                    self._set_review("local", payload)
+                elif kind == "recording_info":
+                    self._update_recording_info(payload)
+                    self.status.set("Review recordings and assign metadata before starting.")
+                    self._set_idle()
+                elif kind == "suggestions":
+                    self._set_idle()
+                    path, ranges = payload
+                    if ranges:
+                        self._show_segment_editor(path, ranges)
+                    else:
+                        messagebox.showinfo("No suggested runs", "Keep the original recording or enter ranges manually.")
+                elif kind == "suggestions_unavailable":
+                    self._set_idle()
+                    messagebox.showinfo("Speed suggestions unavailable", str(payload) + "\n\nYou can enter ranges manually.")
                 elif kind == "cloud_days":
                     self._handle_cloud_days(payload)  # type: ignore[arg-type]
                 elif kind == "auth":
@@ -490,7 +583,7 @@ class UploaderWindow:
                     if payload:
                         self.open_target = Path(str(payload)).as_uri()
                 elif kind == "error":
-                    self.status.set(f"Error: {payload}")
+                    self.status.set("Cancelled." if self.cancel_event.is_set() or isinstance(payload, CancelledError) else f"Error: {payload}")
                     self._append(f"[error] {payload}")
                     self._set_idle()
                     self.root.bell()
@@ -521,21 +614,15 @@ class UploaderWindow:
     def _handle_preview(self, preview: UploadPreview):
         self.upload_preview = preview
         self.preview_source = str(preview.source_root.resolve())
-        lines = [
-            f"{len(preview.items)} MF4 files found on {preview.source_root}",
-            f"{preview.upload_count} raw files will be uploaded; {len(preview.items) - preview.upload_count} raw files are already in SharePoint.",
-            "Decoded outputs will be generated during upload from the same raw logs.",
-            "",
-        ]
-        for item in preview.items[:200]:
-            status = "raw already uploaded" if item.raw_exists else "raw will upload"
-            lines.append(f"{item.calendar_date}  {item.raw_filename}  [{status}]")
-        if len(preview.items) > 200:
-            lines.append(f"... plus {len(preview.items) - 200} more")
+        lines = [f"{len(preview.items)} MF4 files found on {preview.source_root}",
+                 f"{preview.upload_count} new recordings", "", *preview.notes, ""]
+        for item in preview.items:
+            status = "already uploaded" if item.raw_exists else "new"
+            lines.append(f"{item.label}  [{status}]")
         self._set_preview("\n".join(lines))
-        self.details.select(self.preview_frame)
-        self.status.set("Preview ready. Review the list, then click Upload.")
-        self._set_idle()
+        self._set_review("upload", [item.source_path for item in preview.items],
+                         skipped=[item.source_path for item in preview.items if item.raw_exists],
+                         device_ids={item.source_path: item.device_id for item in preview.items})
 
     def _handle_cloud_days(self, days: list[CloudDay]):
         self.cloud_days = days
